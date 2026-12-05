@@ -187,12 +187,17 @@ fn la_fixture_etendue_se_rejoue() {
     //    cette liste, donc une permutation ferait vérifier le masque contre les
     //    mauvaises clés. Sans ce contrôle, l'artefact pourrait publier des clés
     //    étrangères sans que rien ne le dise.
-    for i in 0..AUTORITES {
+    assert_eq!(
+        genese.autorites.len(),
+        AUTORITES,
+        "nombre d'autorités de la genèse"
+    );
+    for (i, autorite) in genese.autorites.iter().enumerate() {
         let cle = SigKeypair::from_bytes_secret(&lire(&format!("autorite-{i}.cle")))
             .unwrap_or_else(|e| panic!("clé d'autorité {i} illisible : {e:?}"));
         assert_eq!(
             cle.public.to_bytes(),
-            genese.autorites[i].to_bytes(),
+            autorite.to_bytes(),
             "la clé publiée {i} n'est pas l'autorité {i} de la genèse"
         );
     }
