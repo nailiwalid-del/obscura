@@ -6,6 +6,7 @@
 pub mod amount;
 pub mod digest;
 pub mod domain;
+pub mod engagement_masquant;
 pub mod felt;
 pub mod merkle;
 pub mod rescue;

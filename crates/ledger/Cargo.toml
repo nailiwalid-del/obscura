@@ -16,6 +16,9 @@ thiserror.workspace = true
 hex.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [features]
 # Mode transparent de développement (LedgerState/apply_transparent, tx en clair,
 # Merkle BLAKE3, Note owner-BLAKE3, WalletKeys owner/nk-BLAKE3) : NON-consensus,

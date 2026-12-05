@@ -17,6 +17,15 @@ pub enum Domain {
     MerkleLeaf = 4,
     MerkleNode = 5,
     Nullifier = 6,
+    /// Engagement statistiquement masquant (ADR-006) : hachage de l'aléa `x`.
+    EngagementAlea = 7,
+    /// Engagement statistiquement masquant (ADR-006) : dérivation des vecteurs
+    /// publics du hachage universel (« rien dans les manches »).
+    EngagementVecteur = 8,
+    /// Canari Rescue (ADR-005) : dérivation de la cible « rien dans les manches ».
+    CanariCible = 9,
+    /// Canari Rescue (ADR-005) : domaine du défi (préimage / collision).
+    Canari = 10,
 }
 
 impl Domain {
@@ -27,13 +36,17 @@ impl Domain {
         Felt::from_small(self as u32)
     }
     /// Tous les domaines (pour tests de distinction).
-    pub const ALL: [Domain; 6] = [
+    pub const ALL: [Domain; 10] = [
         Domain::Owner,
         Domain::Nk,
         Domain::NoteCommitment,
         Domain::MerkleLeaf,
         Domain::MerkleNode,
         Domain::Nullifier,
+        Domain::EngagementAlea,
+        Domain::EngagementVecteur,
+        Domain::CanariCible,
+        Domain::Canari,
     ];
 }
 
@@ -55,7 +68,9 @@ mod tests {
     #[test]
     fn tags_distincts_et_non_nuls() {
         let tags: Vec<u32> = Domain::ALL.iter().map(|d| d.tag()).collect();
-        assert_eq!(tags, vec![1, 2, 3, 4, 5, 6]); // vecteur figé
+        // vecteur figé ; 7-8 ajoutés par ADR-006, 9-10 par ADR-005
+        // (les tags existants sont inchangés)
+        assert_eq!(tags, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         assert!(tags.iter().all(|&t| t != RESERVED_TAG));
         // unicité
         let mut sorted = tags.clone();
