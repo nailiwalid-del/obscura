@@ -1,11 +1,11 @@
 //! Conformité ACVP CIBLÉE — ML-KEM-768, opération de DÉCAPSULATION.
 //!
-//! # Pourquoi ce test appelle `pqcrypto` en direct
+//! # Pourquoi ce test appelle le backend (`ml-kem`) en direct
 //!
 //! `crypto::kem::decapsulate` est HYBRIDE : il fait un Diffie-Hellman X25519, une
 //! décapsulation ML-KEM, puis combine les deux par KDF sur le transcript. Il ne
 //! peut donc pas consommer un vecteur ACVP, qui porte sur la primitive BRUTE.
-//! Ce test valide le BACKEND (`pqcrypto-mlkem`), pas la couche hybride.
+//! Ce test valide le BACKEND (`ml-kem`, RustCrypto), pas la couche hybride.
 //!
 //! Ce n'est pas un pis-aller : le backend est précisément ce qui est marqué
 //! `unmaintained` (cf. `docs/BACKEND_PQ.md`), donc ce test est le filet du jour où
@@ -18,8 +18,12 @@
 //! ne prend AUCUN argument : l'injection est impossible avec ce backend. Voir
 //! `vecteurs/PROVENANCE.md`.
 
-use pqcrypto_mlkem::mlkem768;
-use pqcrypto_traits::kem::{Ciphertext as _, SecretKey as _, SharedSecret as _};
+#![allow(deprecated)] // les vecteurs ACVP portent des clés de décapsulation ÉTENDUES
+
+use ml_kem::{
+    ml_kem_768::Ciphertext, Decapsulate, DecapsulationKey, ExpandedDecapsulationKey,
+    ExpandedKeyEncoding, MlKem768,
+};
 
 const FICHIER: &str = include_str!("vecteurs/mlkem768-decap.txt");
 
@@ -87,15 +91,17 @@ fn le_fichier_de_vecteurs_est_peuple() {
 #[test]
 fn acvp_mlkem768_decapsulation() {
     for (i, vec) in charger().iter().enumerate() {
-        // `{e:?}` et non `{e}` : l'erreur de `pqcrypto-traits` garantit `Debug`,
-        // pas `Display`.
-        let sk = mlkem768::SecretKey::from_bytes(&vec.dk)
+        // Le backend VALIDE la clé étendue (test de hachage FIPS 203) : un vecteur
+        // officiel doit passer ce contrôle.
+        let dk = ExpandedDecapsulationKey::<MlKem768>::try_from(&vec.dk[..])
+            .unwrap_or_else(|e| panic!("vecteur {i} : dk de mauvaise taille ({e:?})"));
+        let sk = DecapsulationKey::<MlKem768>::from_expanded_bytes(&dk)
             .unwrap_or_else(|e| panic!("vecteur {i} : dk refusé par le backend ({e:?})"));
-        let ct = mlkem768::Ciphertext::from_bytes(&vec.c)
+        let ct = Ciphertext::try_from(&vec.c[..])
             .unwrap_or_else(|e| panic!("vecteur {i} : c refusé par le backend ({e:?})"));
-        let ss = mlkem768::decapsulate(&ct, &sk);
+        let ss = sk.decapsulate(&ct);
         assert_eq!(
-            ss.as_bytes(),
+            ss.as_slice(),
             &vec.k[..],
             "vecteur {i} : secret partagé différent du vecteur officiel"
         );

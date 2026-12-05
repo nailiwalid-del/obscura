@@ -6,18 +6,34 @@
 //! REFUSÉE PAR SON NOM (`CryptoError::AlgoPerime`), jamais réinterprétée. La
 //! signature grossit de 16 o (3309 vs 3293) — sous tous les majorants du dépôt.
 //!
-//! Zeroize : la moitié Ed25519 (`SigningKey` dalek) s'efface au drop ; la moitié
-//! ML-DSA est stockée en `Zeroizing<Vec<u8>>` et le type pqcrypto RECONSTRUIT à
-//! chaque signature (repli T1.5 — pqcrypto-mldsa n'expose pas de zeroize).
+//! Backend (décembre 2026) : `ml-dsa` (RustCrypto, Rust pur) remplace
+//! `pqcrypto-mldsa`, non maintenu et affecté par RUSTSEC-2026-0586 (la variante AVX2
+//! acceptait des signatures non conformes, sans correctif disponible). Les
+//! encodages FIPS 204 (clé publique 1952 o, signature 3309 o, clé secrète étendue
+//! 4032 o) sont INCHANGÉS : aucun format de fil ni de fichier ne bouge, ce que
+//! vérifient les vecteurs ACVP de `tests/acvp_mldsa65.rs`.
+//!
+//! Signature : variante DÉTERMINISTE de FIPS 204 (contexte vide). Le secret ML-DSA
+//! est tenu dans un `ExpandedSigningKey`, effacé au drop (feature `zeroize`).
 
 use crate::CryptoError;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use pqcrypto_mldsa::mldsa65;
-use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _, SecretKey as _};
+use ml_dsa::{
+    EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, ExpandedSigningKeyBytes, MlDsa65,
+    Seed, VerifyingKey as MlDsaVerifyingKey,
+};
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
 pub const ED25519_SIG_LEN: usize = 64;
+/// Clé publique ML-DSA-65 encodée (FIPS 204, `pkEncode`).
+pub const MLDSA65_PK_LEN: usize = 1952;
+/// Signature ML-DSA-65 encodée (FIPS 204, `sigEncode`).
+pub const MLDSA65_SIG_LEN: usize = 3309;
+/// Clé secrète ML-DSA-65 étendue (FIPS 204, `skEncode`) — format des fichiers de clé.
+pub const MLDSA65_SK_LEN: usize = 4032;
+
+type MlDsaSignature = ml_dsa::Signature<MlDsa65>;
 
 /// Taille EXACTE d'une [`HybridSignature`] sérialisée : `version (1) ‖ ed25519 (64) ‖
 /// ml-dsa-65 (3309)` = 3 374 o.
@@ -33,7 +49,7 @@ pub const ED25519_SIG_LEN: usize = 64;
 /// [`HybridSignature::from_bytes`] valide contre CETTE constante : la valeur exposée
 /// et la valeur exigée ne peuvent pas diverger. Un test la confronte à la taille
 /// d'une signature réellement produite.
-pub const TAILLE_SIGNATURE_HYBRIDE: usize = 1 + ED25519_SIG_LEN + mldsa65::signature_bytes();
+pub const TAILLE_SIGNATURE_HYBRIDE: usize = 1 + ED25519_SIG_LEN + MLDSA65_SIG_LEN;
 
 /// Identifiant d'algorithme (versioning explicite, cf. kem.rs). `0x01` = round-3,
 /// PÉRIMÉ et refusé par son nom ; `0x02` = FIPS 204 (courant).
@@ -53,52 +69,70 @@ fn verifier_version(b: &[u8], quoi: &'static str) -> Result<(), CryptoError> {
     }
 }
 
+fn decoder_cle_publique_mldsa(b: &[u8]) -> Result<MlDsaVerifyingKey<MlDsa65>, CryptoError> {
+    let enc = EncodedVerifyingKey::<MlDsa65>::try_from(b)
+        .map_err(|_| CryptoError::InvalidEncoding("mldsa pk"))?;
+    Ok(MlDsaVerifyingKey::decode(&enc))
+}
+
+fn decoder_signature_mldsa(b: &[u8]) -> Result<MlDsaSignature, CryptoError> {
+    let enc = EncodedSignature::<MlDsa65>::try_from(b)
+        .map_err(|_| CryptoError::InvalidEncoding("mldsa sig"))?;
+    // `decode` refuse les signatures non conformes (indices d'indice mal formés,
+    // coefficients hors borne) — exactement ce que la variante AVX2 de l'ancien
+    // backend laissait passer.
+    MlDsaSignature::decode(&enc).ok_or(CryptoError::InvalidEncoding("mldsa sig"))
+}
+
 #[derive(Clone)]
 pub struct SigPublicKey {
     pub ed25519: VerifyingKey,
-    pub mldsa: mldsa65::PublicKey,
+    pub mldsa: MlDsaVerifyingKey<MlDsa65>,
 }
 
 pub struct SigKeypair {
     pub public: SigPublicKey,
     ed25519: SigningKey,
-    /// Octets du secret ML-DSA, effacés au drop ; le type pqcrypto est reconstruit
-    /// à chaque signature (cf. tête de module).
-    mldsa: Zeroizing<Vec<u8>>,
+    /// Secret ML-DSA étendu, effacé au drop.
+    mldsa: ExpandedSigningKey<MlDsa65>,
 }
 
 #[derive(Clone)]
 pub struct HybridSignature {
     pub ed25519: Signature,
-    pub mldsa: mldsa65::DetachedSignature,
+    pub mldsa: MlDsaSignature,
 }
 
 impl SigKeypair {
     pub fn generate() -> Self {
-        let mut b = [0u8; 32];
-        OsRng.fill_bytes(&mut b);
+        let mut b = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *b);
         let esk = SigningKey::from_bytes(&b);
         let epk = esk.verifying_key();
-        let (mpk, msk) = mldsa65::keypair();
+        // FIPS 204 ML-DSA.KeyGen : graine ξ de 32 octets uniformes.
+        let mut xi = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *xi);
+        let etendu = ExpandedSigningKey::<MlDsa65>::from_seed(&Seed::from(*xi));
+        let mpk = etendu.verifying_key();
         SigKeypair {
             public: SigPublicKey {
                 ed25519: epk,
                 mldsa: mpk,
             },
             ed25519: esk,
-            mldsa: Zeroizing::new(msk.as_bytes().to_vec()),
+            mldsa: etendu,
         }
     }
 
     /// Signe avec les deux algorithmes (message préfixé par domaine).
     pub fn sign(&self, domain: &str, msg: &[u8]) -> HybridSignature {
         let m = frame(domain, msg);
-        // Reconstruction depuis les octets zeroizés — validés à la construction.
-        let msk = mldsa65::SecretKey::from_bytes(&self.mldsa)
-            .expect("secret ML-DSA validé à la construction");
         HybridSignature {
             ed25519: self.ed25519.sign(&m),
-            mldsa: mldsa65::detached_sign(&m, &msk),
+            mldsa: self
+                .mldsa
+                .sign_deterministic(&m, &[])
+                .expect("contexte vide : la signature ML-DSA ne peut pas échouer"),
         }
     }
 }
@@ -118,7 +152,7 @@ pub fn verify(pk: &SigPublicKey, domain: &str, msg: &[u8], sig: &HybridSignature
     // `verify_strict` : rejette les S non canoniques et les clés d'ordre faible,
     // fermant la malléabilité de signature d'Ed25519 (RFC 8032 §5.4.5 / §8).
     let ed_ok = pk.ed25519.verify_strict(&m, &sig.ed25519).is_ok();
-    let pq_ok = mldsa65::verify_detached_signature(&sig.mldsa, &m, &pk.mldsa).is_ok();
+    let pq_ok = pk.mldsa.verify_with_context(&m, &[], &sig.mldsa);
     ed_ok && pq_ok
 }
 
@@ -133,43 +167,48 @@ impl SigKeypair {
     /// cela ses pairs ne le reconnaissent pas, et toute réputation accumulée est
     /// perdue à chaque lancement.
     ///
-    /// Format : `version ‖ ed25519_sk (32 o) ‖ mldsa_pk ‖ mldsa_sk`.
-    /// La publique Ed25519 est DÉRIVÉE de la secrète ; celle de ML-DSA ne l'est
-    /// pas avec cette crate, elle doit donc être stockée — asymétrie du format qui
-    /// tient à la bibliothèque, pas au protocole.
+    /// Format (inchangé depuis T1) : `version ‖ ed25519_sk (32 o) ‖ mldsa_pk (1952 o)
+    /// ‖ mldsa_sk étendue (4032 o)`. Les fichiers écrits par l'ancien backend se
+    /// relisent tels quels.
     pub fn to_bytes_secret(&self) -> Vec<u8> {
         let mut v = vec![SIG_ALGO_VERSION];
         v.extend_from_slice(&self.ed25519.to_bytes());
-        v.extend_from_slice(self.public.mldsa.as_bytes());
-        v.extend_from_slice(&self.mldsa);
+        v.extend_from_slice(self.public.mldsa.encode().as_slice());
+        #[allow(deprecated)] // format étendu conservé pour la compatibilité des fichiers
+        let sk = Zeroizing::new(self.mldsa.to_expanded());
+        v.extend_from_slice(sk.as_slice());
         v
     }
 
     /// Restaure une paire depuis `to_bytes_secret`. Un fichier round-3 (0x01) est
     /// refusé PAR SON NOM — le nœud dit quoi regénérer au lieu d'un « illisible ».
+    ///
+    /// La clé publique stockée doit être celle que DÉRIVE la clé secrète : un fichier
+    /// incohérent (corruption, assemblage de deux paires) est refusé.
     pub fn from_bytes_secret(b: &[u8]) -> Result<Self, CryptoError> {
         verifier_version(b, "SigKeypair")?;
-        let n_pk = mldsa65::public_key_bytes();
-        let n_sk = mldsa65::secret_key_bytes();
-        if b.len() != 1 + 32 + n_pk + n_sk {
+        if b.len() != 1 + 32 + MLDSA65_PK_LEN + MLDSA65_SK_LEN {
             return Err(CryptoError::InvalidEncoding("SigKeypair"));
         }
-        let mut e = [0u8; 32];
+        let mut e = Zeroizing::new([0u8; 32]);
         e.copy_from_slice(&b[1..33]);
         let esk = SigningKey::from_bytes(&e);
         let epk = esk.verifying_key();
-        let mpk = mldsa65::PublicKey::from_bytes(&b[33..33 + n_pk])
-            .map_err(|_| CryptoError::InvalidEncoding("mldsa pk"))?;
-        // Validé une fois pour toutes ; la reconstruction à l'usage n'échoue plus.
-        mldsa65::SecretKey::from_bytes(&b[33 + n_pk..])
+        let mpk = decoder_cle_publique_mldsa(&b[33..33 + MLDSA65_PK_LEN])?;
+        let sk_enc = ExpandedSigningKeyBytes::<MlDsa65>::try_from(&b[33 + MLDSA65_PK_LEN..])
             .map_err(|_| CryptoError::InvalidEncoding("mldsa sk"))?;
+        #[allow(deprecated)] // format étendu conservé pour la compatibilité des fichiers
+        let msk = ExpandedSigningKey::<MlDsa65>::from_expanded(&sk_enc);
+        if msk.verifying_key() != mpk {
+            return Err(CryptoError::InvalidEncoding("mldsa sk/pk incohérentes"));
+        }
         Ok(SigKeypair {
             public: SigPublicKey {
                 ed25519: epk,
                 mldsa: mpk,
             },
             ed25519: esk,
-            mldsa: Zeroizing::new(b[33 + n_pk..].to_vec()),
+            mldsa: msk,
         })
     }
 }
@@ -178,20 +217,19 @@ impl SigPublicKey {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = vec![SIG_ALGO_VERSION];
         v.extend_from_slice(&self.ed25519.to_bytes());
-        v.extend_from_slice(self.mldsa.as_bytes());
+        v.extend_from_slice(self.mldsa.encode().as_slice());
         v
     }
     pub fn from_bytes(b: &[u8]) -> Result<Self, CryptoError> {
         verifier_version(b, "SigPublicKey")?;
-        if b.len() != 1 + 32 + mldsa65::public_key_bytes() {
+        if b.len() != 1 + 32 + MLDSA65_PK_LEN {
             return Err(CryptoError::InvalidEncoding("SigPublicKey"));
         }
         let mut e = [0u8; 32];
         e.copy_from_slice(&b[1..33]);
         let ed =
             VerifyingKey::from_bytes(&e).map_err(|_| CryptoError::InvalidEncoding("ed25519 pk"))?;
-        let ml = mldsa65::PublicKey::from_bytes(&b[33..])
-            .map_err(|_| CryptoError::InvalidEncoding("mldsa pk"))?;
+        let ml = decoder_cle_publique_mldsa(&b[33..])?;
         Ok(SigPublicKey {
             ed25519: ed,
             mldsa: ml,
@@ -203,7 +241,7 @@ impl HybridSignature {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = vec![SIG_ALGO_VERSION];
         v.extend_from_slice(&self.ed25519.to_bytes());
-        v.extend_from_slice(self.mldsa.as_bytes());
+        v.extend_from_slice(self.mldsa.encode().as_slice());
         v
     }
     pub fn from_bytes(b: &[u8]) -> Result<Self, CryptoError> {
@@ -213,8 +251,7 @@ impl HybridSignature {
         }
         let mut e = [0u8; 64];
         e.copy_from_slice(&b[1..65]);
-        let ml = mldsa65::DetachedSignature::from_bytes(&b[65..])
-            .map_err(|_| CryptoError::InvalidEncoding("mldsa sig"))?;
+        let ml = decoder_signature_mldsa(&b[65..])?;
         Ok(HybridSignature {
             ed25519: Signature::from_bytes(&e),
             mldsa: ml,

@@ -8,19 +8,40 @@
 //! locaux. Tailles identiques à round-3 (pk 1184, ct 1088) : aucun format aval ne
 //! bouge, seuls la version, l'identifiant et le domaine de dérivation changent.
 //!
-//! Zeroize : la moitié X25519 (`StaticSecret` dalek) s'efface au drop ; la moitié
-//! ML-KEM est stockée en `Zeroizing<Vec<u8>>` et le type pqcrypto est RECONSTRUIT à
-//! chaque décapsulation (repli T1.5, choisi : pqcrypto-mlkem n'expose pas de
-//! zeroize — coût, un `from_bytes` de 2400 o par usage, hors chemin chaud).
+//! Backend (décembre 2026) : `ml-kem` (RustCrypto, Rust pur) remplace
+//! `pqcrypto-mlkem`, non maintenu et affecté par RUSTSEC-2026-0585 (contrôles
+//! d'entrée de FIPS 203 absents). Le nouveau backend APPLIQUE ces contrôles : test de
+//! modulus sur la clé d'encapsulation, test de hachage sur la clé de décapsulation.
+//! Encodages inchangés (pk 1184 o, ct 1088 o, dk étendue 2400 o), vérifiés par les
+//! vecteurs ACVP de `tests/acvp_mlkem768.rs`.
+//!
+//! Zeroize : la moitié X25519 (`StaticSecret` dalek) et la moitié ML-KEM
+//! (`DecapsulationKey`, feature `zeroize`) s'effacent au drop.
 
 use crate::CryptoError;
-use pqcrypto_mlkem::mlkem768;
-use pqcrypto_traits::kem::{Ciphertext as _, PublicKey as _, SecretKey as _, SharedSecret as _};
+use ml_kem::array::Array;
+// Le format étendu des clés de décapsulation est DÉPRÉCIÉ par la crate au profit des
+// graines ; il est conservé ici parce que c'est le format des fichiers de clé existants.
+#[allow(deprecated)]
+use ml_kem::{
+    Decapsulate, DecapsulationKey, EncapsulationKey, ExpandedDecapsulationKey, ExpandedKeyEncoding,
+    KeyExport, MlKem768,
+};
 use rand_core::{OsRng, RngCore};
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 pub const X25519_PK_LEN: usize = 32;
+/// Clé d'encapsulation ML-KEM-768 encodée (FIPS 203).
+pub const MLKEM768_PK_LEN: usize = 1184;
+/// Chiffré ML-KEM-768 (FIPS 203).
+pub const MLKEM768_CT_LEN: usize = 1088;
+/// Clé de décapsulation ML-KEM-768 étendue (FIPS 203) — format des fichiers de clé.
+pub const MLKEM768_SK_LEN: usize = 2400;
+
+type ClePublique = EncapsulationKey<MlKem768>;
+type CleSecrete = DecapsulationKey<MlKem768>;
+type Chiffre = ml_kem::ml_kem_768::Ciphertext;
 
 /// Identifiant d'algorithme (versioning explicite). `0x01` = round-3, PÉRIMÉ et
 /// refusé par son nom ; `0x02` = FIPS 203 (courant).
@@ -41,17 +62,34 @@ fn verifier_version(b: &[u8], quoi: &'static str) -> Result<(), CryptoError> {
     }
 }
 
+/// Décode ET VALIDE une clé d'encapsulation (test de modulus de FIPS 203 §7.2).
+fn decoder_cle_publique(b: &[u8]) -> Result<ClePublique, CryptoError> {
+    let enc = Array::try_from(b).map_err(|_| CryptoError::InvalidEncoding("mlkem pk"))?;
+    ClePublique::new(&enc).map_err(|_| CryptoError::InvalidEncoding("mlkem pk"))
+}
+
+fn decoder_chiffre(b: &[u8]) -> Result<Chiffre, CryptoError> {
+    Chiffre::try_from(b).map_err(|_| CryptoError::InvalidEncoding("mlkem ct"))
+}
+
+/// Décode ET VALIDE une clé de décapsulation étendue (test de hachage de FIPS 203 §7.3).
+#[allow(deprecated)] // format étendu conservé pour la compatibilité des fichiers
+pub(crate) fn decoder_cle_secrete(b: &[u8]) -> Result<CleSecrete, CryptoError> {
+    let enc = ExpandedDecapsulationKey::<MlKem768>::try_from(b)
+        .map_err(|_| CryptoError::InvalidEncoding("mlkem sk"))?;
+    CleSecrete::from_expanded_bytes(&enc).map_err(|_| CryptoError::InvalidEncoding("mlkem sk"))
+}
+
 #[derive(Clone)]
 pub struct KemPublicKey {
     pub x25519: [u8; 32],
-    pub mlkem: mlkem768::PublicKey,
+    pub mlkem: ClePublique,
 }
 
 pub struct KemSecretKey {
     x25519: StaticSecret,
-    /// Octets du secret ML-KEM, effacés au drop ; le type pqcrypto est reconstruit
-    /// à chaque décapsulation (cf. tête de module).
-    mlkem: Zeroizing<Vec<u8>>,
+    /// Clé de décapsulation ML-KEM, effacée au drop.
+    mlkem: CleSecrete,
 }
 
 pub struct KemKeypair {
@@ -62,16 +100,20 @@ pub struct KemKeypair {
 #[derive(Clone)]
 pub struct KemCiphertext {
     pub x25519_eph: [u8; 32],
-    pub mlkem_ct: mlkem768::Ciphertext,
+    pub mlkem_ct: Chiffre,
 }
 
 impl KemKeypair {
     pub fn generate() -> Self {
-        let mut xb = [0u8; 32];
-        OsRng.fill_bytes(&mut xb);
-        let xsk = StaticSecret::from(xb);
+        let mut xb = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *xb);
+        let xsk = StaticSecret::from(*xb);
         let xpk = XPublicKey::from(&xsk);
-        let (mpk, msk) = mlkem768::keypair();
+        // FIPS 203 ML-KEM.KeyGen : graine d ‖ z de 64 octets uniformes.
+        let mut graine = Zeroizing::new([0u8; 64]);
+        OsRng.fill_bytes(&mut *graine);
+        let msk = CleSecrete::from_seed(Array::from(*graine));
+        let mpk = msk.encapsulation_key().clone();
         KemKeypair {
             public: KemPublicKey {
                 x25519: *xpk.as_bytes(),
@@ -79,7 +121,7 @@ impl KemKeypair {
             },
             secret: KemSecretKey {
                 x25519: xsk,
-                mlkem: Zeroizing::new(msk.as_bytes().to_vec()),
+                mlkem: msk,
             },
         }
     }
@@ -88,15 +130,15 @@ impl KemKeypair {
 /// Combine les deux secrets en liant tout le transcript (clés publiques + ciphertexts) :
 /// empêche les attaques par mélange de sessions.
 fn combine(ss1: &[u8], ss2: &[u8], eph_pk: &[u8], mlkem_ct: &[u8], pk: &KemPublicKey) -> [u8; 32] {
-    let mut t = Vec::with_capacity(
-        ss1.len() + ss2.len() + eph_pk.len() + mlkem_ct.len() + 32 + mlkem768::public_key_bytes(),
-    );
+    let mut t = Zeroizing::new(Vec::with_capacity(
+        ss1.len() + ss2.len() + eph_pk.len() + mlkem_ct.len() + 32 + MLKEM768_PK_LEN,
+    ));
     t.extend_from_slice(ss1);
     t.extend_from_slice(ss2);
     t.extend_from_slice(eph_pk);
     t.extend_from_slice(mlkem_ct);
     t.extend_from_slice(&pk.x25519);
-    t.extend_from_slice(pk.mlkem.as_bytes());
+    t.extend_from_slice(pk.mlkem.to_bytes().as_slice());
     t.push(KEM_ALGO_VERSION);
     // Le domaine PORTE l'identifiant d'algo : une confusion inter-versions est
     // structurellement impossible (T1.2) — les clés dérivées changent avec lui.
@@ -109,20 +151,25 @@ fn combine(ss1: &[u8], ss2: &[u8], eph_pk: &[u8], mlkem_ct: &[u8], pk: &KemPubli
 /// contrôle, le DH rendrait un secret nul et la moitié courbes du KEM disparaîtrait en
 /// silence, laissant ML-KEM porter seul la sécurité. Voir `NonContributif`.
 pub fn encapsulate(pk: &KemPublicKey) -> Result<(KemCiphertext, [u8; 32]), CryptoError> {
-    let mut eb = [0u8; 32];
-    OsRng.fill_bytes(&mut eb);
-    let esk = StaticSecret::from(eb);
+    let mut eb = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *eb);
+    let esk = StaticSecret::from(*eb);
     let epk = XPublicKey::from(&esk);
     let ss1 = esk.diffie_hellman(&XPublicKey::from(pk.x25519));
     if !ss1.was_contributory() {
         return Err(CryptoError::NonContributif);
     }
-    let (ss2, ct2) = mlkem768::encapsulate(&pk.mlkem);
+    // FIPS 203 ML-KEM.Encaps : m de 32 octets uniformes, tirés ici du RNG du système
+    // (l'API « déterministe » n'est que l'algorithme interne, alimenté par cet aléa).
+    let mut m = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *m);
+    let (ct2, ss2) = pk.mlkem.encapsulate_deterministic(&Array::from(*m));
+    let ss2 = Zeroizing::new(ss2);
     let ss = combine(
         ss1.as_bytes(),
-        ss2.as_bytes(),
+        ss2.as_slice(),
         epk.as_bytes(),
-        ct2.as_bytes(),
+        ct2.as_slice(),
         pk,
     );
     Ok((
@@ -148,16 +195,12 @@ pub fn decapsulate(kp: &KemKeypair, ct: &KemCiphertext) -> Result<[u8; 32], Cryp
     if !ss1.was_contributory() {
         return Err(CryptoError::NonContributif);
     }
-    // Reconstruction du type pqcrypto depuis les octets zeroizés — validés à la
-    // construction, l'échec est donc un bug interne et non une entrée hostile.
-    let msk = mlkem768::SecretKey::from_bytes(&kp.secret.mlkem)
-        .map_err(|_| CryptoError::InvalidEncoding("mlkem sk (interne)"))?;
-    let ss2 = mlkem768::decapsulate(&ct.mlkem_ct, &msk);
+    let ss2 = Zeroizing::new(kp.secret.mlkem.decapsulate(&ct.mlkem_ct));
     Ok(combine(
         ss1.as_bytes(),
-        ss2.as_bytes(),
+        ss2.as_slice(),
         &ct.x25519_eph,
-        ct.mlkem_ct.as_bytes(),
+        ct.mlkem_ct.as_slice(),
         &kp.public,
     ))
 }
@@ -174,37 +217,38 @@ impl KemKeypair {
     /// une clé de réception régénérée rendrait indéchiffrables toutes les notes déjà
     /// reçues — donc les fonds correspondants irrécupérables.
     ///
-    /// Format : `version ‖ x25519_sk (32 o) ‖ mlkem_pk ‖ mlkem_sk`. La publique
-    /// X25519 est DÉRIVÉE de la secrète ; celle de ML-KEM ne l'est pas avec cette
-    /// crate, elle doit donc être stockée — asymétrie du format qui tient à la
-    /// bibliothèque, pas au protocole (même situation que `SigKeypair`).
+    /// Format (inchangé depuis T1) : `version ‖ x25519_sk (32 o) ‖ mlkem_pk (1184 o) ‖
+    /// mlkem_sk étendue (2400 o)`. Les fichiers écrits par l'ancien backend se
+    /// relisent tels quels.
     pub fn to_bytes_secret(&self) -> Vec<u8> {
         let mut v = vec![KEM_ALGO_VERSION];
         v.extend_from_slice(&self.secret.x25519.to_bytes());
-        v.extend_from_slice(self.public.mlkem.as_bytes());
-        v.extend_from_slice(&self.secret.mlkem);
+        v.extend_from_slice(self.public.mlkem.to_bytes().as_slice());
+        #[allow(deprecated)] // format étendu conservé pour la compatibilité des fichiers
+        let sk = Zeroizing::new(self.secret.mlkem.to_expanded_bytes());
+        v.extend_from_slice(sk.as_slice());
         v
     }
 
     /// Restaure une paire depuis `to_bytes_secret`. Un fichier round-3 (0x01) est
     /// refusé PAR SON NOM — le wallet dit quoi regénérer au lieu d'un « illisible ».
+    ///
+    /// La clé secrète est validée (test de hachage FIPS 203) et la clé publique
+    /// stockée doit être celle qu'elle contient.
     pub fn from_bytes_secret(b: &[u8]) -> Result<Self, CryptoError> {
         verifier_version(b, "KemKeypair")?;
-        let n_pk = mlkem768::public_key_bytes();
-        let n_sk = mlkem768::secret_key_bytes();
-        if b.len() != 1 + 32 + n_pk + n_sk {
+        if b.len() != 1 + 32 + MLKEM768_PK_LEN + MLKEM768_SK_LEN {
             return Err(CryptoError::InvalidEncoding("KemKeypair"));
         }
-        let mut x = [0u8; 32];
+        let mut x = Zeroizing::new([0u8; 32]);
         x.copy_from_slice(&b[1..33]);
-        let xsk = StaticSecret::from(x);
+        let xsk = StaticSecret::from(*x);
         let xpk = *XPublicKey::from(&xsk).as_bytes();
-        let mpk = mlkem768::PublicKey::from_bytes(&b[33..33 + n_pk])
-            .map_err(|_| CryptoError::InvalidEncoding("mlkem pk"))?;
-        // Validé ici une fois pour toutes : la reconstruction à l'usage ne revalide
-        // que par cohérence interne.
-        mlkem768::SecretKey::from_bytes(&b[33 + n_pk..])
-            .map_err(|_| CryptoError::InvalidEncoding("mlkem sk"))?;
+        let mpk = decoder_cle_publique(&b[33..33 + MLKEM768_PK_LEN])?;
+        let msk = decoder_cle_secrete(&b[33 + MLKEM768_PK_LEN..])?;
+        if *msk.encapsulation_key() != mpk {
+            return Err(CryptoError::InvalidEncoding("mlkem sk/pk incohérentes"));
+        }
         Ok(KemKeypair {
             public: KemPublicKey {
                 x25519: xpk,
@@ -212,7 +256,7 @@ impl KemKeypair {
             },
             secret: KemSecretKey {
                 x25519: xsk,
-                mlkem: Zeroizing::new(b[33 + n_pk..].to_vec()),
+                mlkem: msk,
             },
         })
     }
@@ -222,18 +266,17 @@ impl KemPublicKey {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = vec![KEM_ALGO_VERSION];
         v.extend_from_slice(&self.x25519);
-        v.extend_from_slice(self.mlkem.as_bytes());
+        v.extend_from_slice(self.mlkem.to_bytes().as_slice());
         v
     }
     pub fn from_bytes(b: &[u8]) -> Result<Self, CryptoError> {
         verifier_version(b, "KemPublicKey")?;
-        if b.len() != 1 + 32 + mlkem768::public_key_bytes() {
+        if b.len() != 1 + 32 + MLKEM768_PK_LEN {
             return Err(CryptoError::InvalidEncoding("KemPublicKey"));
         }
         let mut x = [0u8; 32];
         x.copy_from_slice(&b[1..33]);
-        let m = mlkem768::PublicKey::from_bytes(&b[33..])
-            .map_err(|_| CryptoError::InvalidEncoding("mlkem pk"))?;
+        let m = decoder_cle_publique(&b[33..])?;
         Ok(KemPublicKey {
             x25519: x,
             mlkem: m,
@@ -245,18 +288,17 @@ impl KemCiphertext {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = vec![KEM_ALGO_VERSION];
         v.extend_from_slice(&self.x25519_eph);
-        v.extend_from_slice(self.mlkem_ct.as_bytes());
+        v.extend_from_slice(self.mlkem_ct.as_slice());
         v
     }
     pub fn from_bytes(b: &[u8]) -> Result<Self, CryptoError> {
         verifier_version(b, "KemCiphertext")?;
-        if b.len() != 1 + 32 + mlkem768::ciphertext_bytes() {
+        if b.len() != 1 + 32 + MLKEM768_CT_LEN {
             return Err(CryptoError::InvalidEncoding("KemCiphertext"));
         }
         let mut x = [0u8; 32];
         x.copy_from_slice(&b[1..33]);
-        let m = mlkem768::Ciphertext::from_bytes(&b[33..])
-            .map_err(|_| CryptoError::InvalidEncoding("mlkem ct"))?;
+        let m = decoder_chiffre(&b[33..])?;
         Ok(KemCiphertext {
             x25519_eph: x,
             mlkem_ct: m,
@@ -285,7 +327,7 @@ mod tests {
         for u in ORDRE_FAIBLE {
             let hostile = KemPublicKey {
                 x25519: u,
-                mlkem: bob.public.mlkem,
+                mlkem: bob.public.mlkem.clone(),
             };
             assert!(
                 matches!(encapsulate(&hostile), Err(CryptoError::NonContributif)),

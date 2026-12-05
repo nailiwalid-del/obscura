@@ -1,5 +1,13 @@
 # Backend post-quantique : évaluation des candidats de sortie de `pqcrypto`
 
+> **Décision (2026-12-05) : migration FAITE vers RustCrypto `ml-kem` 0.3 / `ml-dsa`
+> 0.1.** Déclencheur : le critère n° 1 ci-dessous s'est réalisé — de VRAIES
+> vulnérabilités sans correctif ont été publiées sur la famille pqcrypto
+> (RUSTSEC-2026-0585 et 2026-0586). Encodages FIPS inchangés (clés, chiffrés,
+> signatures, clés secrètes étendues des fichiers), vérifiés par les vecteurs ACVP ;
+> les contrôles d'entrée FIPS 203 sont désormais appliqués au décodage. Ce document
+> est conservé comme trace de l'évaluation.
+
 **Date des relevés : 2026-07-22.** Toutes les données chiffrées ci-dessous viennent
 de l'API de crates.io et des dépôts eux-mêmes, à cette date. Elles vieilliront —
 **re-vérifier avant de décider**, la conclusion de ce document dépend de faits qui

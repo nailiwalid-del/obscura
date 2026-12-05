@@ -661,7 +661,14 @@ multi-morceaux n'est testé qu'au niveau du FORMAT (une genèse plafonne à
   n'aurait acheté qu'une surface de confusion. Autorité : `docs/PROTOCOL.md`,
   versioning. Reste ouvert : les vecteurs de conformité officiels (voir
   `docs/CONFORMITE.md` §1 et `docs/superpowers/plans/2026-07-22-porte-aud.md`).
-- ⚠️ **DETTE DE BACKEND PQ (ouverte)** : TOUTE la famille `pqcrypto` est marquée
+- **DETTE DE BACKEND PQ : SOLDÉE le 2026-12-05.** `pqcrypto-mlkem`/`pqcrypto-mldsa`
+  sont remplacés par `ml-kem`/`ml-dsa` (RustCrypto, Rust pur), après la publication
+  de vraies vulnérabilités sans correctif (RUSTSEC-2026-0585 : contrôles d'entrée
+  FIPS 203 absents ; RUSTSEC-2026-0586 : signatures ML-DSA non conformes acceptées
+  en AVX2). Encodages et formats de fichier inchangés, vérifiés par les vecteurs
+  ACVP ; contrôles d'entrée FIPS 203 désormais appliqués ; `deny.toml` n'ignore
+  plus aucun avis. Historique de la dette, conservé ci-dessous :
+- *(historique)* TOUTE la famille `pqcrypto` est marquée
   `unmaintained` (RUSTSEC 2026-0161/0166/0162/0163) — PQClean est ARCHIVÉ en
   amont. La migration FIPS (T1) a DÉPLACÉ cette dette, pas supprimée :
   `pqcrypto-mlkem` et `pqcrypto-mldsa` portent leurs propres avis, au même titre
@@ -674,8 +681,7 @@ multi-morceaux n'est testé qu'au niveau du FORMAT (une genèse plafonne à
   `WalletKeys::{shielded_secret, nk}` (mode transparent seul, cf. plus haut) et
   les clés AEAD dérivées s'effacent au drop ; les moitiés dalek
   (X25519/Ed25519) aussi. Les secrets **ML-KEM et
-  ML-DSA aussi**, par le repli T1.5 : stockés en `Zeroizing<Vec<u8>>`, le type
-  pqcrypto étant RECONSTRUIT à chaque usage (`crypto::kem`, `crypto::sig`) —
-  coût, un `from_bytes` par opération, hors chemin chaud. Autorité :
+  ML-DSA aussi** : depuis le changement de backend (2026-12-05), par les types
+  `ml-kem`/`ml-dsa` eux-mêmes (feature `zeroize`), sans reconstruction à l'usage. Autorité :
   `docs/PROTOCOL.md`.
 - **Prototype pédagogique** : pas d'audit, ne pas utiliser en production.

@@ -1,6 +1,6 @@
 //! Conformité ACVP CIBLÉE — ML-DSA-65, opération de VÉRIFICATION.
 //!
-//! Même raison qu'en ML-KEM d'appeler `pqcrypto` en direct : `crypto::sig::verify`
+//! Même raison qu'en ML-KEM d'appeler le backend (`ml-dsa`) en direct : `crypto::sig::verify`
 //! est hybride (Ed25519 ET ML-DSA) et encadre le message par domaine et
 //! identifiant d'algorithme. Un vecteur ACVP porte sur le message BRUT.
 //!
@@ -27,8 +27,7 @@
 //! du vecteur officiel valide. Ils sont étiquetés `derive-*` et ne sont jamais
 //! comptés comme officiels. Voir `vecteurs/PROVENANCE.md`.
 
-use pqcrypto_mldsa::mldsa65;
-use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _};
+use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
 
 const FICHIER: &str = include_str!("vecteurs/mldsa65-sigver.txt");
 
@@ -139,13 +138,16 @@ fn le_jeu_contient_des_cas_positifs() {
 fn acvp_mldsa65_verification() {
     for vec in charger() {
         // `{e:?}` : voir la note dans `acvp_mlkem768.rs`.
-        let pk = mldsa65::PublicKey::from_bytes(&vec.pk)
-            .unwrap_or_else(|e| panic!("{} : pk refusée par le backend ({e:?})", vec.origine));
+        let pk_enc = EncodedVerifyingKey::<MlDsa65>::try_from(&vec.pk[..])
+            .unwrap_or_else(|e| panic!("{} : pk de mauvaise taille ({e:?})", vec.origine));
+        let pk = VerifyingKey::<MlDsa65>::decode(&pk_enc);
         // Une signature invalide peut l'être par sa STRUCTURE : le décodage
         // échoue alors, et c'est un rejet légitime — pas un défaut du test.
-        let obtenu = match mldsa65::DetachedSignature::from_bytes(&vec.sig) {
-            Ok(sig) => mldsa65::verify_detached_signature(&sig, &vec.msg, &pk).is_ok(),
-            Err(_) => false,
+        let sig_enc = EncodedSignature::<MlDsa65>::try_from(&vec.sig[..])
+            .unwrap_or_else(|e| panic!("{} : signature de mauvaise taille ({e:?})", vec.origine));
+        let obtenu = match Signature::<MlDsa65>::decode(&sig_enc) {
+            Some(sig) => pk.verify_with_context(&vec.msg, &[], &sig),
+            None => false,
         };
         assert_eq!(
             obtenu, vec.attendu,

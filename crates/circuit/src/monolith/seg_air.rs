@@ -892,8 +892,8 @@ impl winterfell::Air for SegMonolithAir {
         // RACINE : assertée UNE SEULE FOIS sur la porteuse (les entrées s'y
         // raccrochent par la liaison `root_in`). Le côte-à-côte l'assertait sur
         // chaque chemin — d'où les 4 assertions économisées.
-        for k in 0..DIGEST_FELTS {
-            a.push(Assertion::single(ROOT_C + k, 0, self.pi.root[k]));
+        for (k, &racine) in self.pi.root.iter().enumerate().take(DIGEST_FELTS) {
+            a.push(Assertion::single(ROOT_C + k, 0, racine));
         }
 
         // Segments de SORTIE : préambule de commitment + commitment public.
@@ -2242,8 +2242,8 @@ mod tests {
                 (OWNER_C, owner.0[0].to_winter()),
                 (NK_C, nk.0[0].to_winter()),
             ];
-            for i in 0..f.m() {
-                let note = &w.inputs[i].note;
+            for (i, entree) in w.inputs.iter().enumerate().take(f.m()) {
+                let note = &entree.note;
                 let cm = rescue::note_commitment(note.value, &note.owner, &note.rho, &note.r);
                 let leaf = proved_hash::merkle::leaf(&cm);
                 cibles.push((f.rho_c(i), note.rho.0[0].to_winter()));
@@ -2251,8 +2251,8 @@ mod tests {
                 cibles.push((f.leaf_c(i), leaf.0[0].to_winter()));
                 cibles.push((f.vin_c(i), BaseElement::new(note.value)));
             }
-            for j in 0..f.n() {
-                cibles.push((f.vout_c(j), BaseElement::new(w.outputs[j].value)));
+            for (j, sortie) in w.outputs.iter().enumerate().take(f.n()) {
+                cibles.push((f.vout_c(j), BaseElement::new(sortie.value)));
             }
 
             for (col, temoin) in cibles {

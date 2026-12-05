@@ -33,8 +33,8 @@ pub struct WalletKeys {
 
 // Effacement des secrets bruts au drop (durcissement #7). Les moitiés dalek de `spend`
 // (Ed25519) et `receive` (X25519) s'effacent déjà d'elles-mêmes au drop ; les moitiés
-// pqcrypto (ML-KEM/ML-DSA) sont effacées depuis T1 — octets en `Zeroizing`, type
-// pqcrypto reconstruit à chaque usage (cf. crypto/{kem,sig}.rs).
+// ML-KEM/ML-DSA aussi (types `ml-kem`/`ml-dsa` à effacement au drop, cf.
+// crypto/{kem,sig}.rs).
 impl Drop for WalletKeys {
     fn drop(&mut self) {
         use zeroize::Zeroize;
